@@ -1,0 +1,105 @@
+name: NEPSE forecast
+
+on:
+  schedule:
+    # NEPSE trades Sun-Thu and closes 15:00 NPT. Cron is UTC (NPT = UTC+5:45).
+    # Two attempts per trading evening; a run that finds no new trading day exits in seconds.
+    - cron: "45 11 * * 0-4"     # 17:30 NPT
+    - cron: "45 17 * * 0-4"     # 23:30 NPT
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "auto = fine-tune daily, full retrain weekly"
+        type: choice
+        options: [auto, full, incremental]
+        default: auto
+      force:
+        description: "Rebuild even if there is no new trading day"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: [index.html, nepse_pipeline.py, .github/workflows/nepse.yml]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: nepse-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    outputs:
+      publish: ${{ steps.decide.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: nepse_pipeline.py
+
+      - name: Install dependencies (CPU PyTorch)
+        run: |
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet numpy pandas scipy scikit-learn requests
+
+      # Checkpoint, prediction log and last published files live in ./state between runs.
+      - name: Restore state
+        uses: actions/cache@v4
+        with:
+          path: state
+          key: nepse-state-${{ github.run_id }}
+          restore-keys: nepse-state-
+
+      - name: Check data, train / update model, build forecast
+        id: run
+        env:
+          FORCE: ${{ github.event.inputs.force }}
+          MODE: ${{ github.event.inputs.mode }}
+        run: |
+          ARGS=""
+          [ "$FORCE" = "true" ] && ARGS="$ARGS --force"
+          [ -n "$MODE" ] && ARGS="$ARGS --mode $MODE"
+          python nepse_pipeline.py $ARGS
+
+      # Publish when there is new data, or when index.html / the workflow changed (push) or someone ran it by hand.
+      - name: Decide whether to publish
+        id: decide
+        run: |
+          if [ "${{ steps.run.outputs.changed }}" = "true" ] || [ "${{ github.event_name }}" != "schedule" ]; then
+            if [ -d state/site/data ]; then echo "publish=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          fi
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble site
+        if: steps.decide.outputs.publish == 'true'
+        run: |
+          mkdir -p _site
+          cp -r state/site/. _site/
+          cp index.html _site/index.html
+          touch _site/.nojekyll
+
+      - uses: actions/configure-pages@v5
+        if: steps.decide.outputs.publish == 'true'
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.decide.outputs.publish == 'true'
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
